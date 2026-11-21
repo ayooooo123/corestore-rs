@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use corestore::{Corestore, GetOptions};
@@ -403,4 +405,71 @@ async fn releasing_the_last_finding_peers_guard_concludes_pending_updates() {
             .unwrap()
             .unwrap()
     );
+}
+
+#[tokio::test]
+async fn close_preserves_every_acknowledged_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Corestore::open(dir.path()).unwrap();
+    let session = store.get(GetOptions::name("closing")).await.unwrap();
+    let core = session.core().clone();
+    let acknowledged = Arc::new(AtomicU64::new(0));
+    let writer_acknowledged = acknowledged.clone();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let writer = tokio::spawn(async move {
+        core.append(&[b"first".as_slice()]).await.unwrap();
+        writer_acknowledged.fetch_add(1, Ordering::Release);
+        started.send(()).unwrap();
+        for index in 0..1_000 {
+            if core.append(&[vec![index as u8]]).await.is_err() {
+                break;
+            }
+            writer_acknowledged.fetch_add(1, Ordering::Release);
+        }
+    });
+    ready.await.unwrap();
+    store.close().await;
+    writer.await.unwrap();
+    let acknowledged = acknowledged.load(Ordering::Acquire);
+    drop(session);
+
+    let reopened = Corestore::open(dir.path()).unwrap();
+    let session = reopened.get(GetOptions::name("closing")).await.unwrap();
+    assert_eq!(session.length(), acknowledged);
+}
+
+#[tokio::test]
+async fn suspend_resume_keeps_open_core_writable() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Corestore::open(dir.path()).unwrap();
+    let session = store.get(GetOptions::name("suspended")).await.unwrap();
+    session.append(&[b"before".as_slice()]).await.unwrap();
+    store.suspend().await.unwrap();
+    let waiting = session.core().clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        done_tx.send(runtime.block_on(waiting.append(&[b"during".as_slice()])))
+    });
+    assert!(
+        done_rx
+            .recv_timeout(std::time::Duration::from_millis(50))
+            .is_err()
+    );
+    store.resume_blocking().unwrap();
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    writer.join().unwrap().unwrap();
+    session.append(&[b"after".as_slice()]).await.unwrap();
+    store.close().await;
+    drop(session);
+
+    let reopened = Corestore::open(dir.path()).unwrap();
+    let session = reopened.get(GetOptions::name("suspended")).await.unwrap();
+    assert_eq!(session.length(), 3);
 }

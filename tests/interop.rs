@@ -153,6 +153,8 @@ async fn rust_reads_a_js_corestore_core() {
     let store = Corestore::open(&tmp.path().join("rust")).unwrap();
     let swarm = swarm(&port, &store, true).await;
     let core = store.get(GetOptions::key(key)).await.unwrap();
+    // As JS apps do: without a findingPeers guard, an update before the first peer is `false`.
+    let _finding = core.finding_peers();
     assert!(
         timeout(Duration::from_secs(60), core.update(None))
             .await

@@ -62,7 +62,6 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 /// cores in the group report as they commit (JS `notifyGroup`'s handle).
 pub struct GroupNotify {
     store: Store,
-    group: u64,
     topic: [u8; 32],
     root: Weak<Root>,
     updates: mpsc::UnboundedReceiver<GroupUpdate>,
@@ -71,9 +70,12 @@ pub struct GroupNotify {
 impl GroupNotify {
     /// Core keys updated at or after `since` (epoch milliseconds), newest first.
     pub fn updates(&self, since: u64) -> Result<Vec<[u8; 32]>> {
+        let Some(group) = self.store.get_group(&self.topic)? else {
+            return Ok(Vec::new());
+        };
         Ok(self
             .store
-            .group_updates(self.group, since)?
+            .group_updates(group, since)?
             .into_iter()
             .map(|row| row.key)
             .collect())
@@ -388,6 +390,29 @@ impl Corestore {
         &self.root.store
     }
 
+    /// Flushes storage before an OS suspension. Operations started while suspended
+    /// wait for [`Corestore::resume`] or [`Corestore::resume_blocking`].
+    ///
+    /// The host must resume from a thread that is not blocked in a store access.
+    pub async fn suspend(&self) -> Result<()> {
+        self.root.store.suspend()?;
+        Ok(())
+    }
+
+    /// Allows waiting operations after [`Corestore::suspend`].
+    ///
+    /// The host must call this or [`Corestore::resume_blocking`] from a thread that
+    /// is not blocked in a store access.
+    pub async fn resume(&self) -> Result<()> {
+        self.resume_blocking()
+    }
+
+    /// Allows waiting operations after [`Corestore::suspend`] from a plain thread.
+    pub fn resume_blocking(&self) -> Result<()> {
+        self.root.store.resume()?;
+        Ok(())
+    }
+
     pub fn namespace_key(&self) -> &[u8; 32] {
         &self.ns
     }
@@ -424,10 +449,8 @@ impl Corestore {
         Ok(self.root.store.create_group(topic)?)
     }
 
-    /// `store.notifyGroup(topic)`: the group's log plus its live updates. The
-    /// group is allocated if nothing created it yet (JS's `setGroup` does).
+    /// `store.notifyGroup(topic)`: the group's log plus its live updates.
     pub fn notify_group(&self, topic: [u8; 32]) -> Result<GroupNotify> {
-        let group = self.root.store.create_group(&topic)?;
         let (tx, rx) = mpsc::unbounded_channel();
         lock(&self.root.group_notifiers)
             .entry(topic)
@@ -435,7 +458,6 @@ impl Corestore {
             .push(tx);
         Ok(GroupNotify {
             store: self.root.store.clone(),
-            group,
             topic,
             root: Arc::downgrade(&self.root),
             updates: rx,
@@ -547,10 +569,11 @@ impl Corestore {
             (None, None, Some(dk)) => dk,
             (None, None, None) => return Err(Error::NoKey),
         };
-        let resumed = self.resume(&dk).await;
+        let resumed = self.resume_core(&dk).await;
         let store_range = lock(&self.root.inflight_range);
         if let Some(core) = resumed {
             if !self.read_only()
+                && alias_discovery_key.is_none()
                 && let Some(alias) = &alias
             {
                 self.root.store.set_alias(alias, core.discovery_key())?;
@@ -576,6 +599,7 @@ impl Corestore {
             _ => Core::open_by_discovery_key(&self.root.store, &dk, core_opts)?,
         };
         if !self.read_only()
+            && alias_discovery_key.is_none()
             && let Some(alias) = alias
         {
             self.root.store.set_alias(&alias, core.discovery_key())?;
@@ -585,7 +609,7 @@ impl Corestore {
     }
 
     /// An open core, also reviving one waiting to be garbage collected.
-    async fn resume(&self, dk: &[u8; 32]) -> Option<Core> {
+    async fn resume_core(&self, dk: &[u8; 32]) -> Option<Core> {
         self.root.resume(dk).await
     }
 
@@ -630,15 +654,19 @@ impl Corestore {
         }
     }
 
+    /// Closes this store and waits for every core to finish its teardown.
     pub async fn close(&self) {
         self.scope.close();
         if self.is_root {
-            let scopes = lock(&self.root.scopes);
-            for scope in scopes.iter().filter_map(Weak::upgrade) {
-                scope.close();
+            {
+                let scopes = lock(&self.root.scopes);
+                for scope in scopes.iter().filter_map(Weak::upgrade) {
+                    scope.close();
+                }
             }
             for core in self.open_cores() {
                 core.close();
+                core.replication_closed().await;
             }
             self.root.store.close();
         }
@@ -675,7 +703,7 @@ impl Corestore {
     /// core first, where a plain purge leaves a core with live sessions alone. Either way the
     /// name aliases pointing at the core go with it, so the same name opens a fresh core.
     pub async fn purge_with(&self, discovery_key: &[u8; 32], force: bool) -> Result<bool> {
-        let core = match self.resume(discovery_key).await {
+        let core = match self.resume_core(discovery_key).await {
             Some(c) => c,
             None => match Core::open_by_discovery_key(
                 &self.root.store,
