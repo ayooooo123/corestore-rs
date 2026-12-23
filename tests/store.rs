@@ -161,6 +161,51 @@ async fn idle_cores_are_collected_unless_used_again() {
     assert!(store.open_cores().is_empty());
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_session_dropped_on_a_plain_thread_is_collected() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    // Opened without a runtime too: the store learns it from `get`.
+    let store = std::thread::spawn(move || Corestore::open(&path).unwrap())
+        .join()
+        .unwrap();
+    let session = store.get(GetOptions::name("a")).await.unwrap();
+    std::thread::spawn(move || drop(session))
+        .join()
+        .expect("dropping the last session must not need a runtime");
+    assert_eq!(store.open_cores().len(), 1);
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(store.open_cores().is_empty());
+}
+
+#[test]
+fn a_sweep_lost_with_its_runtime_is_started_again() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let first = runtime();
+    let (store, late) = first.block_on(async {
+        let store = Corestore::open(dir.path()).unwrap();
+        drop(store.get(GetOptions::name("a")).await.unwrap());
+        let late = store.get(GetOptions::name("b")).await.unwrap();
+        (store, late)
+    });
+    drop(first);
+    // Only a runtime that shut down is known here.
+    drop(late);
+    assert_eq!(store.open_cores().len(), 2);
+    runtime().block_on(async {
+        drop(store.get(GetOptions::name("c")).await.unwrap());
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(store.open_cores().is_empty());
+    });
+}
+
 #[tokio::test]
 async fn a_peer_gets_any_stored_core_on_demand() {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
