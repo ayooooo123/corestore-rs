@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use blake2b_simd::Params;
@@ -13,7 +13,9 @@ use hypercore::replicator::PROTOCOL;
 use hypercore::storage::{Alias, StorageError, Store, StoreOptions};
 use hypercore::{Core, CoreError, CoreOptions, GroupUpdate, Manifest, Session};
 use protomux::Mux;
+use tokio::runtime::Handle;
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 /// JS `DEFAULT_NAMESPACE`: 32 zero bytes.
 pub const DEFAULT_NAMESPACE: [u8; 32] = [0; 32];
@@ -163,6 +165,11 @@ struct Root {
     muxes: Mutex<Vec<Mux>>,
     watchers: Mutex<Vec<mpsc::UnboundedSender<Core>>>,
     gc: Mutex<HashMap<[u8; 32], u8>>,
+    /// The running `sweep`. Locked only while `gc` is held.
+    sweep: Mutex<Option<JoinHandle<()>>>,
+    /// The first runtime this store saw. The last session of a core may drop on a thread
+    /// without one, and that drop starts the sweep.
+    runtime: OnceLock<Handle>,
     scopes: Mutex<Vec<Weak<Scope>>>,
     inflight_range: Mutex<Option<(u32, u32)>>,
     /// `_groupNotifiers`: one list of live handles per group topic.
@@ -368,10 +375,13 @@ impl Corestore {
             muxes: Mutex::default(),
             watchers: Mutex::default(),
             gc: Mutex::default(),
+            sweep: Mutex::default(),
+            runtime: OnceLock::new(),
             scopes: Mutex::default(),
             inflight_range: Mutex::default(),
             group_notifiers: Mutex::default(),
         };
+        root.runtime();
         Ok(Corestore {
             root: Arc::new(root),
             ns: DEFAULT_NAMESPACE,
@@ -795,7 +805,19 @@ impl Root {
         }
     }
 
+    /// The caller's runtime, else the first one this store saw.
+    fn runtime(&self) -> Option<Handle> {
+        match Handle::try_current() {
+            Ok(current) => {
+                self.runtime.get_or_init(|| current.clone());
+                Some(current)
+            }
+            Err(_) => self.runtime.get().cloned(),
+        }
+    }
+
     fn register(self: &Arc<Self>, core: Core) -> Core {
+        self.runtime();
         let dk = *core.discovery_key();
         let core = {
             let mut cores = lock(&self.cores);
@@ -875,15 +897,22 @@ impl Root {
         core.replicate_paired(mux, req);
     }
 
-    /// First strike for a core that went idle; starts the sweep if needed.
+    /// First strike for a core that went idle; starts the sweep if needed. Runs in a session's
+    /// drop, on any thread, so it must not panic: without a runtime the core waits for the
+    /// next strike that has one.
     fn strike(self: &Arc<Self>, dk: [u8; 32]) {
         let mut gc = lock(&self.gc);
-        if gc.contains_key(&dk) || !lock(&self.cores).contains_key(&dk) {
+        if !lock(&self.cores).contains_key(&dk) {
             return;
         }
-        gc.insert(dk, 1);
-        if gc.len() == 1 {
-            tokio::spawn(sweep(Arc::downgrade(self)));
+        gc.entry(dk).or_insert(1);
+        let mut task = lock(&self.sweep);
+        // A sweep whose runtime shut down is finished too, and is replaced.
+        if task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        if let Some(runtime) = self.runtime() {
+            *task = Some(runtime.spawn(sweep(Arc::downgrade(self))));
         }
     }
 }
@@ -926,7 +955,10 @@ async fn sweep(root: Weak<Root>) {
                 gc.remove(&dk);
             }
         }
-        if lock(&root.gc).is_empty() {
+        let gc = lock(&root.gc);
+        if gc.is_empty() {
+            // Cleared under the `gc` lock, so a strike after this starts a new sweep.
+            *lock(&root.sweep) = None;
             return;
         }
     }
