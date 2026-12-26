@@ -593,6 +593,9 @@ impl Corestore {
             }
             return Ok(core.session(!opts.inactive));
         }
+        // Take defaults for fields that this crate does not set, so that hypercore-rs can add a
+        // field without breaking this build.
+        #[allow(clippy::needless_update)]
         let core_opts = CoreOptions {
             key,
             key_pair,
@@ -603,6 +606,7 @@ impl Corestore {
             manifest_version: opts.manifest_version.unwrap_or(self.manifest_version),
             inflight_range: opts.inflight_range.or(*store_range),
             group: opts.group,
+            ..Default::default()
         };
         let core = match key {
             Some(_) if alias_discovery_key.is_none() => Core::open(&self.root.store, core_opts)?,
