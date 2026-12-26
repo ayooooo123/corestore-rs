@@ -1,5 +1,5 @@
 use corestore::{Corestore, GetOptions};
-use hypercore::{CoreError, GetOptions as CoreGetOptions};
+use hypercore::{CoreError, GetOptions as CoreGetOptions, storage::InfoOptions};
 
 #[tokio::test]
 async fn inflight_range_updates_open_and_future_cores() {
@@ -133,5 +133,35 @@ async fn scope_and_exclusive_lifecycle() {
         b"ok"
     );
     assert!(first_scope.get(GetOptions::name("shared")).await.is_err());
+    store.close().await;
+}
+
+#[tokio::test]
+async fn a_named_core_carries_its_alias_on_the_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Corestore::open(dir.path()).unwrap();
+    let named = store.get(GetOptions::name("view")).await.unwrap();
+    let dk = *named.discovery_key();
+    let infos = store
+        .storage()
+        .get_infos(&[dk], InfoOptions::default())
+        .unwrap();
+    assert_eq!(
+        infos[0]
+            .as_ref()
+            .unwrap()
+            .core
+            .alias
+            .as_ref()
+            .map(|a| a.name.as_str()),
+        Some("view")
+    );
+    let plain = store.get(GetOptions::key([7; 32])).await.unwrap();
+    let plain_dk = *plain.discovery_key();
+    let infos = store
+        .storage()
+        .get_infos(&[plain_dk], InfoOptions::default())
+        .unwrap();
+    assert!(infos[0].as_ref().unwrap().core.alias.is_none());
     store.close().await;
 }
