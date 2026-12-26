@@ -605,6 +605,7 @@ impl Corestore {
             no_create: key.is_none() || self.read_only(),
             manifest_version: opts.manifest_version.unwrap_or(self.manifest_version),
             inflight_range: opts.inflight_range.or(*store_range),
+            alias: alias.clone(),
             group: opts.group,
             ..Default::default()
         };
